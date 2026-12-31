@@ -199,44 +199,46 @@ def _extract_levels(graph, trader_plan: str, final_decision: str,
     return blank
 
 
-class CostTracker:
-    """LangChain callback that accumulates token usage per model across a run.
-
-    Thread-safe (the graph can fan out). Captures input/output tokens and call
-    counts keyed by the model name the provider reports, so deep- and quick-model
-    usage can be priced separately afterwards.
+def _make_cost_tracker():
+    """Build a LangChain callback that accumulates token usage per model across a
+    run. Must subclass BaseCallbackHandler (LangChain's manager reads
+    ``handler.raise_error`` and the ignore_* flags). Defined in a factory so the
+    langchain import stays out of the catalog/metrics code paths. Thread-safe;
+    captures input/output tokens + call counts keyed by the reported model name,
+    so deep- and quick-model usage can be priced separately afterwards.
     """
+    from langchain_core.callbacks import BaseCallbackHandler
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.by_model: dict[str, dict] = {}
+    class _CostTracker(BaseCallbackHandler):
+        def __init__(self) -> None:
+            super().__init__()
+            self._lock = threading.Lock()
+            self.by_model: dict[str, dict] = {}
 
-    # BaseCallbackHandler duck-typing — LangChain calls these if present.
-    def on_chat_model_start(self, *a, **k) -> None:  # noqa: D401
-        pass
+        def on_llm_end(self, response, **kwargs) -> None:
+            try:
+                gen = response.generations[0][0]
+            except (IndexError, TypeError, AttributeError):
+                return
+            msg = getattr(gen, "message", None)
+            um = getattr(msg, "usage_metadata", None) if msg is not None else None
+            model = None
+            if msg is not None:
+                rm = getattr(msg, "response_metadata", None) or {}
+                model = rm.get("model_name") or rm.get("model")
+            if not model:
+                lo = getattr(response, "llm_output", None) or {}
+                model = lo.get("model_name") or lo.get("model")
+            model = model or "unknown"
+            if not um:
+                return
+            with self._lock:
+                slot = self.by_model.setdefault(model, {"in": 0, "out": 0, "calls": 0})
+                slot["in"] += int(um.get("input_tokens", 0) or 0)
+                slot["out"] += int(um.get("output_tokens", 0) or 0)
+                slot["calls"] += 1
 
-    def on_llm_end(self, response, **kwargs) -> None:
-        try:
-            gen = response.generations[0][0]
-        except (IndexError, TypeError, AttributeError):
-            return
-        msg = getattr(gen, "message", None)
-        um = getattr(msg, "usage_metadata", None) if msg is not None else None
-        model = None
-        if msg is not None:
-            rm = getattr(msg, "response_metadata", None) or {}
-            model = rm.get("model_name") or rm.get("model")
-        if not model:
-            lo = getattr(response, "llm_output", None) or {}
-            model = lo.get("model_name") or lo.get("model")
-        model = model or "unknown"
-        if not um:
-            return
-        with self._lock:
-            slot = self.by_model.setdefault(model, {"in": 0, "out": 0, "calls": 0})
-            slot["in"] += int(um.get("input_tokens", 0) or 0)
-            slot["out"] += int(um.get("output_tokens", 0) or 0)
-            slot["calls"] += 1
+    return _CostTracker()
 
 
 _OPENROUTER_PRICING: dict | None = None
@@ -567,7 +569,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             instrument_context=instrument_context,
         )
         # Track token usage across every LLM call so we can price the run.
-        cost_tracker = CostTracker()
+        cost_tracker = _make_cost_tracker()
         stream_args = graph.propagator.get_graph_args(callbacks=[cost_tracker])
 
         emitted: dict[str, str] = {}
