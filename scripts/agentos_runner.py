@@ -29,7 +29,9 @@ import argparse
 import json
 import os
 import sys
+import threading
 import traceback
+import urllib.request
 from pathlib import Path
 
 # Repo root = parent of this scripts/ dir. Load the repo's .env so API keys
@@ -144,7 +146,7 @@ def _metrics(ticker: str) -> dict:
 
 
 def _extract_levels(graph, trader_plan: str, final_decision: str,
-                    market_report: str = "", price=None) -> dict:
+                    market_report: str = "", price=None, callbacks=None) -> dict:
     """One cheap quick-model call → structured trade levels + one-line thesis.
 
     Reads the already-generated technical report + trader plan + final decision
@@ -181,7 +183,8 @@ def _extract_levels(graph, trader_plan: str, final_decision: str,
             f"TRADER PLAN:\n{trader_plan[:5000]}\n\n"
             f"FINAL DECISION:\n{final_decision[:3500]}\n\nJSON:"
         )
-        resp = graph.quick_thinking_llm.invoke([HumanMessage(content=prompt)])
+        cfg = {"callbacks": callbacks} if callbacks else None
+        resp = graph.quick_thinking_llm.invoke([HumanMessage(content=prompt)], config=cfg)
         text = getattr(resp, "content", "") or ""
         if isinstance(text, list):  # some providers return content parts
             text = " ".join(str(p) for p in text)
@@ -194,6 +197,120 @@ def _extract_levels(graph, trader_plan: str, final_decision: str,
     except Exception:
         pass
     return blank
+
+
+class CostTracker:
+    """LangChain callback that accumulates token usage per model across a run.
+
+    Thread-safe (the graph can fan out). Captures input/output tokens and call
+    counts keyed by the model name the provider reports, so deep- and quick-model
+    usage can be priced separately afterwards.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.by_model: dict[str, dict] = {}
+
+    # BaseCallbackHandler duck-typing — LangChain calls these if present.
+    def on_chat_model_start(self, *a, **k) -> None:  # noqa: D401
+        pass
+
+    def on_llm_end(self, response, **kwargs) -> None:
+        try:
+            gen = response.generations[0][0]
+        except (IndexError, TypeError, AttributeError):
+            return
+        msg = getattr(gen, "message", None)
+        um = getattr(msg, "usage_metadata", None) if msg is not None else None
+        model = None
+        if msg is not None:
+            rm = getattr(msg, "response_metadata", None) or {}
+            model = rm.get("model_name") or rm.get("model")
+        if not model:
+            lo = getattr(response, "llm_output", None) or {}
+            model = lo.get("model_name") or lo.get("model")
+        model = model or "unknown"
+        if not um:
+            return
+        with self._lock:
+            slot = self.by_model.setdefault(model, {"in": 0, "out": 0, "calls": 0})
+            slot["in"] += int(um.get("input_tokens", 0) or 0)
+            slot["out"] += int(um.get("output_tokens", 0) or 0)
+            slot["calls"] += 1
+
+
+_OPENROUTER_PRICING: dict | None = None
+
+
+def _openrouter_pricing() -> dict:
+    """{model_id: (usd_per_input_token, usd_per_output_token)} from OpenRouter's
+    public catalogue — the universal price source (covers openai/*, anthropic/*,
+    etc.). Fetched once; empty on failure so pricing degrades to tokens-only."""
+    global _OPENROUTER_PRICING
+    if _OPENROUTER_PRICING is not None:
+        return _OPENROUTER_PRICING
+    out: dict = {}
+    try:
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/models", headers={"User-Agent": "agentos-runner"}
+        )
+        with urllib.request.urlopen(req, timeout=12) as r:
+            data = json.loads(r.read().decode("utf-8")).get("data", [])
+        for m in data:
+            mid = m.get("id")
+            pr = m.get("pricing") or {}
+            try:
+                pin, pout = float(pr.get("prompt", 0)), float(pr.get("completion", 0))
+            except (TypeError, ValueError):
+                continue
+            if mid:
+                out[mid] = (pin, pout)
+    except Exception:
+        pass
+    _OPENROUTER_PRICING = out
+    return out
+
+
+def _resolve_price(model: str, provider: str, pricing: dict):
+    """Find per-token (in, out) price for a model, trying provider-prefixed
+    OpenRouter ids when the reported name is bare (e.g. 'gpt-5.6')."""
+    if model in pricing:
+        return pricing[model]
+    cands = []
+    if "/" not in model:
+        cands += [f"{provider}/{model}", f"openai/{model}", f"anthropic/{model}",
+                  f"google/{model}", f"x-ai/{model}", f"deepseek/{model}"]
+    for c in cands:
+        if c in pricing:
+            return pricing[c]
+    return None
+
+
+def _price_usage(by_model: dict, provider: str) -> dict:
+    """Turn per-model token counts into a cost summary. costUSD is None when any
+    used model could not be priced (tokens are always reported)."""
+    pricing = _openrouter_pricing()
+    total_in = total_out = calls = 0
+    cost = 0.0
+    priced = True
+    rows = []
+    for model, u in by_model.items():
+        price = _resolve_price(model, provider, pricing)
+        mc = (u["in"] * price[0] + u["out"] * price[1]) if price else None
+        if mc is None:
+            priced = False
+        else:
+            cost += mc
+        rows.append({"model": model, "inputTokens": u["in"], "outputTokens": u["out"],
+                     "calls": u["calls"], "costUSD": round(mc, 4) if mc is not None else None})
+        total_in += u["in"]; total_out += u["out"]; calls += u["calls"]
+    return {
+        "inputTokens": total_in, "outputTokens": total_out,
+        "totalTokens": total_in + total_out, "calls": calls,
+        "costUSD": round(cost, 4) if (priced and by_model) else None,
+        "priced": priced and bool(by_model),
+        "byModel": sorted(rows, key=lambda r: -(r["inputTokens"] + r["outputTokens"])),
+    }
 
 
 def cmd_ibkr() -> int:
@@ -449,7 +566,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             asset_type=args.asset_type,
             instrument_context=instrument_context,
         )
-        stream_args = graph.propagator.get_graph_args()
+        # Track token usage across every LLM call so we can price the run.
+        cost_tracker = CostTracker()
+        stream_args = graph.propagator.get_graph_args(callbacks=[cost_tracker])
 
         emitted: dict[str, str] = {}
 
@@ -514,8 +633,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 decision,
                 market_report=final_state.get("market_report", ""),
                 price=metrics_data.get("price"),
+                callbacks=[cost_tracker],
             )
             emit({"type": "levels", "ticker": args.ticker, "data": levels})
+
+        # Price the whole run from the tracked token usage.
+        usage = _price_usage(cost_tracker.by_model, args.provider)
+        emit({"type": "cost", "ticker": args.ticker, "data": usage})
 
         # Persist the same markdown report tree the CLI writes, so runs are
         # inspectable on disk too.
@@ -534,6 +658,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "decision": decision,
                 "reports": reports,
                 "levels": levels,
+                "usage": usage,
                 "reportPath": report_path,
             }
         )
